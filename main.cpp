@@ -2,13 +2,11 @@
 #include <windows.h>
 #include <stdio.h>
 
-/* =========================================================================
-   1. CUSTOM CRITICAL SECTION BASED ON WIN32 EVENT OBJECT
-   ========================================================================= */
+// Своя критическая секция на основе события Win32
 typedef struct {
-    HANDLE hEvent;          /* Auto-reset kernel event handle */
-    DWORD dwOwnerThreadId;  /* ID of the thread currently owning the lock */
-    LONG lRecursionCount;   /* Recursion counter for nested locks by same thread */
+    HANDLE hEvent;          // дескриптор события с автосбросом
+    DWORD dwOwnerThreadId;  // ID потока, который сейчас держит секцию
+    LONG lRecursionCount;   // счетчик повторных входов тем же потоком
 } MY_CRITICAL_SECTION;
 
 void PrintApiError(const char* funcName) {
@@ -22,7 +20,7 @@ BOOL InitMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
     pcs->dwOwnerThreadId = 0;
     pcs->lRecursionCount = 0;
 
-    /* Create unnamed auto-reset event (FALSE), initially signaled (TRUE) */
+    // Создаем событие с автосбросом (FALSE), изначально свободное (TRUE)
     pcs->hEvent = CreateEventA(NULL, FALSE, TRUE, NULL);
     if (pcs->hEvent == NULL) {
         PrintApiError("CreateEventA");
@@ -39,13 +37,13 @@ BOOL EnterMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
 
     currentThreadId = GetCurrentThreadId();
 
-    /* Allow recursive entry if the same thread already owns the section */
+    // Если этот же поток уже внутри - просто увеличиваем счетчик, чтобы не заблокировать самих себя
     if (pcs->dwOwnerThreadId == currentThreadId) {
         pcs->lRecursionCount++;
         return TRUE;
     }
 
-    /* Wait until the event becomes signaled; OS automatically resets it */
+    // Ждем освобождения события, система сама сбросит его обратно в занятое
     waitResult = WaitForSingleObject(pcs->hEvent, INFINITE);
     if (waitResult != WAIT_OBJECT_0) {
         PrintApiError("WaitForSingleObject (EnterMyCriticalSection)");
@@ -60,7 +58,7 @@ BOOL EnterMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
 BOOL LeaveMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
     if (pcs == NULL || pcs->hEvent == NULL) return FALSE;
 
-    /* Ensure only the owning thread can release the critical section */
+    // Не даем чужому потоку освободить секцию
     if (pcs->dwOwnerThreadId != GetCurrentThreadId()) {
         fprintf(stderr, "[LOGIC ERROR] Attempt to release unowned critical section!\n");
         return FALSE;
@@ -69,7 +67,7 @@ BOOL LeaveMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
     pcs->lRecursionCount--;
     if (pcs->lRecursionCount == 0) {
         pcs->dwOwnerThreadId = 0;
-        /* Set event to signaled state so the next waiting thread can enter */
+        // Открываем секцию для следующего потока
         if (!SetEvent(pcs->hEvent)) {
             PrintApiError("SetEvent (LeaveMyCriticalSection)");
             return FALSE;
@@ -89,16 +87,14 @@ BOOL DeleteMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
     return TRUE;
 }
 
-/* =========================================================================
-   2. ARBITRARY FORMAT MESSAGE QUEUE (PURE C, NO C++ CLASSES OR VECTORS)
-   ========================================================================= */
+// Очередь сообщений на односвязном списке (чистый C, без классов и векторов)
 #define MAX_PAYLOAD_SIZE 128
 
 typedef struct {
-    DWORD dwSenderId;                   /* Sender thread ID */
-    DWORD dwMessageSeq;                 /* Sequential message number */
-    DWORD dwDataSize;                   /* Payload size in bytes */
-    BYTE  byPayload[MAX_PAYLOAD_SIZE];  /* Raw byte payload */
+    DWORD dwSenderId;                   // кто отправил
+    DWORD dwMessageSeq;                 // номер пакета по порядку
+    DWORD dwDataSize;                   // сколько байт занято
+    BYTE  byPayload[MAX_PAYLOAD_SIZE];  // сами данные
 } MESSAGE;
 
 typedef struct QueueNode {
@@ -111,8 +107,8 @@ typedef struct {
     QueueNode* pTail;
     DWORD dwCount;
     DWORD dwMaxCapacity;
-    HANDLE hHeap;                       /* Process default heap handle */
-    MY_CRITICAL_SECTION csLock;         /* Custom critical section for protection */
+    HANDLE hHeap;                       // дескриптор кучи процесса
+    MY_CRITICAL_SECTION csLock;         // наша секция для защиты очереди
 } MESSAGE_QUEUE;
 
 BOOL InitQueue(MESSAGE_QUEUE* pq, DWORD maxCapacity) {
@@ -132,7 +128,7 @@ BOOL InitQueue(MESSAGE_QUEUE* pq, DWORD maxCapacity) {
     return InitMyCriticalSection(&pq->csLock);
 }
 
-/* Returns: 1 on success, 0 if queue is full, -1 on API/system error */
+// Добавление в очередь: 1 - ок, 0 - нет места, -1 - ошибка API
 int PushMessage(MESSAGE_QUEUE* pq, const MESSAGE* pSrcMsg) {
     QueueNode* pNewNode;
 
@@ -142,10 +138,10 @@ int PushMessage(MESSAGE_QUEUE* pq, const MESSAGE* pSrcMsg) {
 
     if (pq->dwCount >= pq->dwMaxCapacity) {
         LeaveMyCriticalSection(&pq->csLock);
-        return 0; /* Queue is full */
+        return 0; // очередь забита
     }
 
-    /* Allocate memory using Win32 API HeapAlloc */
+    // Выделяем память через Win32 API вместо malloc
     pNewNode = (QueueNode*)HeapAlloc(pq->hHeap, HEAP_ZERO_MEMORY, sizeof(QueueNode));
     if (pNewNode == NULL) {
         fprintf(stderr, "[API ERROR] HeapAlloc failed to allocate node memory!\n");
@@ -153,7 +149,7 @@ int PushMessage(MESSAGE_QUEUE* pq, const MESSAGE* pSrcMsg) {
         return -1;
     }
 
-    /* Copy raw message bytes using Win32 CopyMemory */
+    // Копируем структуру сообщения через CopyMemory
     CopyMemory(&pNewNode->msg, pSrcMsg, sizeof(MESSAGE));
     pNewNode->pNext = NULL;
 
@@ -172,7 +168,7 @@ int PushMessage(MESSAGE_QUEUE* pq, const MESSAGE* pSrcMsg) {
     return 1;
 }
 
-/* Returns: 1 on success, 0 if queue is empty, -1 on API/system error */
+// Чтение из очереди: 1 - ок, 0 - пусто, -1 - ошибка API
 int PopMessage(MESSAGE_QUEUE* pq, MESSAGE* pDstMsg) {
     QueueNode* pTemp;
 
@@ -182,12 +178,12 @@ int PopMessage(MESSAGE_QUEUE* pq, MESSAGE* pDstMsg) {
 
     if (pq->dwCount == 0 || pq->pHead == NULL) {
         LeaveMyCriticalSection(&pq->csLock);
-        return 0; /* Queue is empty */
+        return 0; // забирать нечего
     }
 
     pTemp = pq->pHead;
 
-    /* Copy message data to destination buffer via CopyMemory */
+    // Забираем данные в буфер читателя
     CopyMemory(pDstMsg, &pTemp->msg, sizeof(MESSAGE));
 
     pq->pHead = pq->pHead->pNext;
@@ -196,7 +192,7 @@ int PopMessage(MESSAGE_QUEUE* pq, MESSAGE* pDstMsg) {
     }
     pq->dwCount--;
 
-    /* Free node memory using Win32 API HeapFree */
+    // Освобождаем память узла обратно в кучу
     if (!HeapFree(pq->hHeap, 0, pTemp)) {
         PrintApiError("HeapFree");
         LeaveMyCriticalSection(&pq->csLock);
@@ -217,9 +213,7 @@ void DestroyQueue(MESSAGE_QUEUE* pq) {
     DeleteMyCriticalSection(&pq->csLock);
 }
 
-/* =========================================================================
-   3. WRITER AND READER WORKER THREADS
-   ========================================================================= */
+// Настройки потоков для теста
 #define NUM_WRITERS 2
 #define NUM_READERS 2
 #define MESSAGES_PER_WRITER 5
@@ -253,7 +247,7 @@ DWORD WINAPI WriterThread(LPVOID lpParam) {
                        writerNum, threadId, (char*)msg.byPayload);
                 break;
             } else if (pushRes == 0) {
-                /* Queue is full, yield time slice */
+                // Очередь полная, ждем пока читатели разгребут
                 Sleep(15);
             } else {
                 fprintf(stderr, "[WRITER %lu] Critical failure while pushing!\n", writerNum);
@@ -284,7 +278,7 @@ DWORD WINAPI ReaderThread(LPVOID lpParam) {
                    readerNum, threadId, msg.dwDataSize, (char*)msg.byPayload);
             Sleep(35);
         } else if (popRes == 0) {
-            /* Exit if queue is empty AND all writers have finished */
+            // Если в очереди пусто и все писатели уже отработали - выходим
             if (InterlockedCompareExchange(&g_lActiveWriters, 0, 0) == 0) {
                 break;
             }
@@ -300,9 +294,6 @@ DWORD WINAPI ReaderThread(LPVOID lpParam) {
     return 0;
 }
 
-/* =========================================================================
-   4. ENTRY POINT (MAIN)
-   ========================================================================= */
 int main(void) {
     HANDLE hThreads[NUM_WRITERS + NUM_READERS];
     DWORD dwThreadId;
@@ -315,7 +306,7 @@ int main(void) {
         return 1;
     }
 
-    /* Start Writer threads */
+    // Запускаем писателей
     for (i = 0; i < NUM_WRITERS; i++) {
         hThreads[i] = CreateThread(
             NULL, 0, WriterThread, (LPVOID)(ULONG_PTR)(i + 1), 0, &dwThreadId
@@ -327,7 +318,7 @@ int main(void) {
         }
     }
 
-    /* Start Reader threads */
+    // Запускаем читателей
     for (i = 0; i < NUM_READERS; i++) {
         hThreads[NUM_WRITERS + i] = CreateThread(
             NULL, 0, ReaderThread, (LPVOID)(ULONG_PTR)(i + 1), 0, &dwThreadId
@@ -339,20 +330,19 @@ int main(void) {
         }
     }
 
-    /* Wait for all threads to complete */
+    // Ждем завершения всех потоков
     waitRes = WaitForMultipleObjects(NUM_WRITERS + NUM_READERS, hThreads, TRUE, INFINITE);
     if (waitRes == WAIT_FAILED) {
         PrintApiError("WaitForMultipleObjects");
     }
 
-    /* Close all thread handles */
+    // Закрываем дескрипторы потоков
     for (i = 0; i < NUM_WRITERS + NUM_READERS; i++) {
         if (!CloseHandle(hThreads[i])) {
             PrintApiError("CloseHandle (Thread)");
         }
     }
 
-    /* Destroy queue and custom critical section */
     DestroyQueue(&g_Queue);
     printf("=== Execution completed successfully. All resources freed. ===\n");
 
