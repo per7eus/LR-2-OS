@@ -1,214 +1,286 @@
-#define _CRT_SECURE_NO_WARNINGS
+
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 
-/* 1. Обработка ошибок Win32 API */
-void PrintApiError(const char* funcName) {
-    fprintf(stderr, "[API ERROR] %s failed, code: %lu\n", funcName, GetLastError());
-}
+#define NUM_WRITERS 2
+#define NUM_READERS 2
+#define MESSAGES_PER_WRITER 5
+#define MAX_MESSAGE_SIZE 128
 
-/* 2. Критическая секция на основе объекта "Событие" */
-typedef struct {
-    HANDLE hEvent;
-} MY_CRITICAL_SECTION;
-
-BOOL InitMyCS(MY_CRITICAL_SECTION* pcs) {
-    /* Auto-reset (FALSE), изначально свободно (TRUE) */
-    pcs->hEvent = CreateEventA(NULL, FALSE, TRUE, NULL);
-    if (pcs->hEvent == NULL) {
-        PrintApiError("CreateEventA");
-        return FALSE;
-    }
-    return TRUE;
-}
-
-BOOL EnterMyCS(MY_CRITICAL_SECTION* pcs) {
-    if (WaitForSingleObject(pcs->hEvent, INFINITE) != WAIT_OBJECT_0) {
-        PrintApiError("WaitForSingleObject");
-        return FALSE;
-    }
-    return TRUE;
-}
-
-BOOL LeaveMyCS(MY_CRITICAL_SECTION* pcs) {
-    if (!SetEvent(pcs->hEvent)) {
-        PrintApiError("SetEvent");
-        return FALSE;
-    }
-    return TRUE;
-}
-
-void DeleteMyCS(MY_CRITICAL_SECTION* pcs) {
-    if (pcs->hEvent != NULL && !CloseHandle(pcs->hEvent)) {
-        PrintApiError("CloseHandle (Event)");
-    }
-}
-
-/* 3. Потокобезопасная очередь сообщений произвольного формата */
+// Структура сообщения
 typedef struct {
     DWORD dwSenderId;
-    DWORD dwSeq;
-    char  szText[64];
+    DWORD dwSequence;
+    DWORD dwDataSize;
+    BYTE data[MAX_MESSAGE_SIZE];
 } MESSAGE;
 
-typedef struct Node {
-    MESSAGE msg;
-    struct Node* pNext;
-} Node;
+// Узел односвязного списка
+typedef struct QueueNode {
+    MESSAGE message;
+    struct QueueNode* next;
+} QueueNode;
 
+// Очередь сообщений
 typedef struct {
-    Node* pHead;
-    Node* pTail;
+    QueueNode* head;
+    QueueNode* tail;
+    DWORD dwCount;
     HANDLE hHeap;
-    MY_CRITICAL_SECTION csLock;
-    BOOL bStop;
 } MESSAGE_QUEUE;
 
-BOOL InitQueue(MESSAGE_QUEUE* pq) {
-    ZeroMemory(pq, sizeof(MESSAGE_QUEUE));
-    pq->hHeap = GetProcessHeap();
-    if (pq->hHeap == NULL) {
-        PrintApiError("GetProcessHeap");
-        return FALSE;
-    }
-    return InitMyCS(&pq->csLock);
-}
-
-BOOL PushMessage(MESSAGE_QUEUE* pq, const MESSAGE* pMsg) {
-    Node* pNew;
-    if (!EnterMyCS(&pq->csLock)) return FALSE;
-
-    pNew = (Node*)HeapAlloc(pq->hHeap, HEAP_ZERO_MEMORY, sizeof(Node));
-    if (pNew == NULL) {
-        PrintApiError("HeapAlloc");
-        LeaveMyCS(&pq->csLock);
-        return FALSE;
-    }
-
-    CopyMemory(&pNew->msg, pMsg, sizeof(MESSAGE));
-
-    if (pq->pTail == NULL) {
-        pq->pHead = pNew;
-        pq->pTail = pNew;
-    } else {
-        pq->pTail->pNext = pNew;
-        pq->pTail = pNew;
-    }
-
-    return LeaveMyCS(&pq->csLock);
-}
-
-/* Возвращает: 1 - прочитано, 0 - пусто, -1 - завершение работы или ошибка */
-int PopMessage(MESSAGE_QUEUE* pq, MESSAGE* pMsg) {
-    Node* pTemp;
-    if (!EnterMyCS(&pq->csLock)) return -1;
-
-    if (pq->pHead == NULL) {
-        int res = pq->bStop ? -1 : 0;
-        LeaveMyCS(&pq->csLock);
-        return res;
-    }
-
-    pTemp = pq->pHead;
-    CopyMemory(pMsg, &pTemp->msg, sizeof(MESSAGE));
-
-    pq->pHead = pq->pHead->pNext;
-    if (pq->pHead == NULL) pq->pTail = NULL;
-
-    if (!HeapFree(pq->hHeap, 0, pTemp)) {
-        PrintApiError("HeapFree");
-        LeaveMyCS(&pq->csLock);
-        return -1;
-    }
-
-    return LeaveMyCS(&pq->csLock) ? 1 : -1;
-}
-
-void StopQueue(MESSAGE_QUEUE* pq) {
-    if (EnterMyCS(&pq->csLock)) {
-        pq->bStop = TRUE;
-        LeaveMyCS(&pq->csLock);
-    }
-}
-
-void DestroyQueue(MESSAGE_QUEUE* pq) {
-    MESSAGE dummy;
-    while (PopMessage(pq, &dummy) == 1) {}
-    DeleteMyCS(&pq->csLock);
-}
-
-/* 4. Потоки писателей и читателей */
+// Глобальная очередь
 MESSAGE_QUEUE g_Queue;
 
-DWORD WINAPI WriterThread(LPVOID lpParam) {
-    DWORD id = (DWORD)(ULONG_PTR)lpParam;
-    DWORD i;
-    MESSAGE msg;
+// Количество активных писателей
+volatile LONG g_lActiveWriters = NUM_WRITERS;
 
-    for (i = 1; i <= 5; i++) {
-        ZeroMemory(&msg, sizeof(MESSAGE));
-        msg.dwSenderId = GetCurrentThreadId();
-        msg.dwSeq = i;
-        wsprintfA(msg.szText, "Msg #%lu from Writer-%lu", i, id);
+// Инициализация очереди
+BOOL InitQueue(MESSAGE_QUEUE* pQueue) {
+    pQueue->head = NULL;
+    pQueue->tail = NULL;
+    pQueue->dwCount = 0;
+    pQueue->hHeap = GetProcessHeap();
 
-        if (!PushMessage(&g_Queue, &msg)) return 1;
-        printf("[Writer %lu] Sent: %s\n", id, msg.szText);
-        Sleep(20);
+    return (pQueue->hHeap != NULL);
+}
+
+// Добавление сообщения в очередь
+BOOL PushMessage(MESSAGE_QUEUE* pQueue, const MESSAGE* pMessage) {
+    QueueNode* pNode;
+
+    pNode = (QueueNode*)HeapAlloc(
+        pQueue->hHeap,
+        HEAP_ZERO_MEMORY,
+        sizeof(QueueNode)
+    );
+
+    if (pNode == NULL) {
+        return FALSE;
     }
+
+    CopyMemory(&pNode->message, pMessage, sizeof(MESSAGE));
+    pNode->next = NULL;
+
+    if (pQueue->tail == NULL) {
+        pQueue->head = pNode;
+        pQueue->tail = pNode;
+    }
+    else {
+        pQueue->tail->next = pNode;
+        pQueue->tail = pNode;
+    }
+
+    pQueue->dwCount++;
+
+    return TRUE;
+}
+
+// Извлечение сообщения из очереди
+BOOL PopMessage(MESSAGE_QUEUE* pQueue, MESSAGE* pMessage) {
+    QueueNode* pNode;
+
+    if (pQueue->head == NULL) {
+        return FALSE;
+    }
+
+    pNode = pQueue->head;
+
+    CopyMemory(pMessage, &pNode->message, sizeof(MESSAGE));
+
+    pQueue->head = pNode->next;
+
+    if (pQueue->head == NULL) {
+        pQueue->tail = NULL;
+    }
+
+    pQueue->dwCount--;
+
+    HeapFree(pQueue->hHeap, 0, pNode);
+
+    return TRUE;
+}
+
+// Освобождение памяти очереди
+void DestroyQueue(MESSAGE_QUEUE* pQueue) {
+    QueueNode* pNode;
+    QueueNode* pNext;
+
+    pNode = pQueue->head;
+
+    while (pNode != NULL) {
+        pNext = pNode->next;
+        HeapFree(pQueue->hHeap, 0, pNode);
+        pNode = pNext;
+    }
+
+    pQueue->head = NULL;
+    pQueue->tail = NULL;
+    pQueue->dwCount = 0;
+}
+
+// Поток-писатель
+DWORD WINAPI WriterThread(LPVOID lpParam) {
+    DWORD dwWriterId = (DWORD)(ULONG_PTR)lpParam;
+    DWORD i;
+
+    for (i = 1; i <= MESSAGES_PER_WRITER; i++) {
+        MESSAGE message;
+
+        ZeroMemory(&message, sizeof(MESSAGE));
+
+        message.dwSenderId = dwWriterId;
+        message.dwSequence = i;
+
+        sprintf_s(
+            (char*)message.data,
+            MAX_MESSAGE_SIZE,
+            "Message %lu from writer %lu",
+            i,
+            dwWriterId
+        );
+
+        message.dwDataSize =
+            (DWORD)strlen((char*)message.data) + 1;
+
+        if (PushMessage(&g_Queue, &message)) {
+            printf(
+                "[Writer %lu] Added: %s\n",
+                dwWriterId,
+                message.data
+            );
+        }
+        else {
+            printf("[Writer %lu] Memory allocation error!\n",
+                dwWriterId);
+        }
+
+        Sleep(100);
+    }
+
+    InterlockedDecrement(&g_lActiveWriters);
+
+    printf("[Writer %lu] Finished\n", dwWriterId);
+
     return 0;
 }
 
+// Поток-читатель
 DWORD WINAPI ReaderThread(LPVOID lpParam) {
-    DWORD id = (DWORD)(ULONG_PTR)lpParam;
-    MESSAGE msg;
-    int res;
+    DWORD dwReaderId = (DWORD)(ULONG_PTR)lpParam;
+    MESSAGE message;
 
-    while ((res = PopMessage(&g_Queue, &msg)) != -1) {
-        if (res == 1) {
-            printf("    [Reader %lu] Received: %s\n", id, msg.szText);
-            Sleep(35);
-        } else {
-            Sleep(10); /* Очередь пуста, ждем новые сообщения */
+    while (TRUE) {
+
+        if (PopMessage(&g_Queue, &message)) {
+
+            printf(
+                "[Reader %lu] Received from writer %lu: %s\n",
+                dwReaderId,
+                message.dwSenderId,
+                message.data
+            );
+
+        }
+        else {
+
+            if (InterlockedCompareExchange(
+                &g_lActiveWriters, 0, 0) == 0) {
+
+                if (g_Queue.head == NULL) {
+                    break;
+                }
+            }
+
+            Sleep(50);
         }
     }
+
+    printf("[Reader %lu] Finished\n", dwReaderId);
+
     return 0;
 }
 
-/* 5. Главная функция */
+// Главная функция
 int main(void) {
-    HANDLE hWriters[2], hReaders[2];
-    int i;
+    HANDLE hWriters[NUM_WRITERS];
+    HANDLE hReaders[NUM_READERS];
 
-    if (!InitQueue(&g_Queue)) return 1;
+    DWORD i;
 
-    for (i = 0; i < 2; i++) {
-        hWriters[i] = CreateThread(NULL, 0, WriterThread, (LPVOID)(ULONG_PTR)(i + 1), 0, NULL);
-        hReaders[i] = CreateThread(NULL, 0, ReaderThread, (LPVOID)(ULONG_PTR)(i + 1), 0, NULL);
-        if (hWriters[i] == NULL || hReaders[i] == NULL) {
-            PrintApiError("CreateThread");
+    if (!InitQueue(&g_Queue)) {
+        printf("Queue initialization error!\n");
+        return 1;
+    }
+
+    printf("=== Message Queue WITHOUT Critical Section ===\n\n");
+
+    // Создание потоков-писателей
+    for (i = 0; i < NUM_WRITERS; i++) {
+        hWriters[i] = CreateThread(
+            NULL,
+            0,
+            WriterThread,
+            (LPVOID)(ULONG_PTR)(i + 1),
+            0,
+            NULL
+        );
+
+        if (hWriters[i] == NULL) {
+            printf("Writer thread creation error!\n");
             return 1;
         }
     }
 
-    /* Ждем завершения только писателей */
-    if (WaitForMultipleObjects(2, hWriters, TRUE, INFINITE) == WAIT_FAILED) {
-        PrintApiError("WaitForMultipleObjects (Writers)");
+    // Создание потоков-читателей
+    for (i = 0; i < NUM_READERS; i++) {
+        hReaders[i] = CreateThread(
+            NULL,
+            0,
+            ReaderThread,
+            (LPVOID)(ULONG_PTR)(i + 1),
+            0,
+            NULL
+        );
+
+        if (hReaders[i] == NULL) {
+            printf("Reader thread creation error!\n");
+            return 1;
+        }
     }
 
-    /* Сообщаем очереди, что новых писем больше не будет */
-    StopQueue(&g_Queue);
+    // Ожидание завершения писателей
+    WaitForMultipleObjects(
+        NUM_WRITERS,
+        hWriters,
+        TRUE,
+        INFINITE
+    );
 
-    /* Ждем, пока читатели дочитают остатки и завершатся */
-    if (WaitForMultipleObjects(2, hReaders, TRUE, INFINITE) == WAIT_FAILED) {
-        PrintApiError("WaitForMultipleObjects (Readers)");
+    // Ожидание завершения читателей
+    WaitForMultipleObjects(
+        NUM_READERS,
+        hReaders,
+        TRUE,
+        INFINITE
+    );
+
+    // Закрытие дескрипторов писателей
+    for (i = 0; i < NUM_WRITERS; i++) {
+        CloseHandle(hWriters[i]);
     }
 
-    for (i = 0; i < 2; i++) {
-        if (!CloseHandle(hWriters[i])) PrintApiError("CloseHandle");
-        if (!CloseHandle(hReaders[i])) PrintApiError("CloseHandle");
+    // Закрытие дескрипторов читателей
+    for (i = 0; i < NUM_READERS; i++) {
+        CloseHandle(hReaders[i]);
     }
+
+    printf("\n=== All threads finished ===\n");
+
+    printf("Messages remaining: %lu\n", g_Queue.dwCount);
 
     DestroyQueue(&g_Queue);
-    printf("=== Done! ===\n");
+
     return 0;
 }
