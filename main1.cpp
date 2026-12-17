@@ -28,6 +28,9 @@ BOOL InitMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
 }
 
 BOOL EnterMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
+    // Раскомментируйте строку ниже, чтобы отключить секцию и увидеть кашу:
+    // return TRUE;
+
     LONG currentThreadId;
     DWORD waitResult;
 
@@ -52,6 +55,9 @@ BOOL EnterMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
 }
 
 BOOL LeaveMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
+    // Раскомментируйте строку ниже, чтобы отключить секцию и увидеть кашу:
+    // return TRUE;
+
     if (pcs == NULL || pcs->hEvent == NULL) return FALSE;
 
     if (InterlockedCompareExchange(&pcs->lOwnerThreadId, 0, 0) != (LONG)GetCurrentThreadId()) {
@@ -200,6 +206,7 @@ void DestroyQueue(MESSAGE_QUEUE* pq) {
 MESSAGE_QUEUE g_Queue;
 LONG g_lActiveWriters = NUM_WRITERS;
 MY_CRITICAL_SECTION g_csWriters;
+MY_CRITICAL_SECTION g_csConsole;
 
 void DecrementActiveWriters(void) {
     if (EnterMyCriticalSection(&g_csWriters)) {
@@ -217,12 +224,14 @@ LONG GetActiveWriters(void) {
     return count;
 }
 
-void PrintGarbled(const char* str) {
+void PrintSafe(const char* str) {
+    EnterMyCriticalSection(&g_csConsole);
     while (*str) {
         putchar(*str++);
         fflush(stdout);
-        SwitchToThread();
+        Sleep(5); // Задержка гарантирует перемешивание, если секция отключена
     }
+    LeaveMyCriticalSection(&g_csConsole);
 }
 
 DWORD WINAPI WriterThread(LPVOID lpParam) {
@@ -251,7 +260,7 @@ DWORD WINAPI WriterThread(LPVOID lpParam) {
                       "[WRITER %lu | TID %lu] -> Sent: \"%s\"\n",
                       writerNum, threadId, (char*)msg.byPayload);
             logBuffer[sizeof(logBuffer) - 1] = '\0';
-            PrintGarbled(logBuffer);
+            PrintSafe(logBuffer);
         } else {
             fprintf(stderr, "[WRITER %lu] Critical failure while pushing!\n", writerNum);
             DecrementActiveWriters();
@@ -279,7 +288,7 @@ DWORD WINAPI ReaderThread(LPVOID lpParam) {
                       "    [READER %lu | TID %lu] <- Received (%lu bytes): \"%s\"\n",
                       readerNum, threadId, msg.dwDataSize, (char*)msg.byPayload);
             logBuffer[sizeof(logBuffer) - 1] = '\0';
-            PrintGarbled(logBuffer);
+            PrintSafe(logBuffer);
         } else if (popRes == 0) {
             if (GetActiveWriters() == 0) {
                 if (PopMessage(&g_Queue, &msg) == 1) {
@@ -287,12 +296,12 @@ DWORD WINAPI ReaderThread(LPVOID lpParam) {
                               "    [READER %lu | TID %lu] <- Received (%lu bytes): \"%s\"\n",
                               readerNum, threadId, msg.dwDataSize, (char*)msg.byPayload);
                     logBuffer[sizeof(logBuffer) - 1] = '\0';
-                    PrintGarbled(logBuffer);
+                    PrintSafe(logBuffer);
                     continue;
                 }
                 break;
             }
-            SwitchToThread();
+            Sleep(5);
         } else {
             fprintf(stderr, "[READER %lu] Critical failure while popping!\n", readerNum);
             return 1;
@@ -320,12 +329,20 @@ int main(void) {
         return 1;
     }
 
+    if (!InitMyCriticalSection(&g_csConsole)) {
+        fprintf(stderr, "Failed to initialize console critical section.\n");
+        DeleteMyCriticalSection(&g_csWriters);
+        DestroyQueue(&g_Queue);
+        return 1;
+    }
+
     for (i = 0; i < NUM_WRITERS; i++) {
         hThreads[i] = CreateThread(
             NULL, 0, WriterThread, (LPVOID)(ULONG_PTR)(i + 1), 0, &dwThreadId
         );
         if (hThreads[i] == NULL) {
             PrintApiError("CreateThread (Writer)");
+            DeleteMyCriticalSection(&g_csConsole);
             DeleteMyCriticalSection(&g_csWriters);
             DestroyQueue(&g_Queue);
             return 1;
@@ -338,6 +355,7 @@ int main(void) {
         );
         if (hThreads[NUM_WRITERS + i] == NULL) {
             PrintApiError("CreateThread (Reader)");
+            DeleteMyCriticalSection(&g_csConsole);
             DeleteMyCriticalSection(&g_csWriters);
             DestroyQueue(&g_Queue);
             return 1;
@@ -355,6 +373,7 @@ int main(void) {
         }
     }
 
+    DeleteMyCriticalSection(&g_csConsole);
     DeleteMyCriticalSection(&g_csWriters);
     DestroyQueue(&g_Queue);
     printf("\n=== Execution completed successfully. All resources freed. ===\n");
