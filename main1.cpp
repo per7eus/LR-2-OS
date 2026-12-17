@@ -4,7 +4,7 @@
 
 typedef struct {
     HANDLE hEvent;
-    volatile LONG lOwnerThreadId;
+    volatile DWORD dwOwnerThreadId;
     LONG lRecursionCount;
 } MY_CRITICAL_SECTION;
 
@@ -16,7 +16,7 @@ void PrintApiError(const char* funcName) {
 BOOL InitMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
     if (pcs == NULL) return FALSE;
 
-    pcs->lOwnerThreadId = 0;
+    pcs->dwOwnerThreadId = 0;
     pcs->lRecursionCount = 0;
 
     pcs->hEvent = CreateEventA(NULL, FALSE, TRUE, NULL);
@@ -31,14 +31,14 @@ BOOL EnterMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
     // Раскомментируйте строку ниже, чтобы отключить секцию и увидеть кашу:
     // return TRUE;
 
-    LONG currentThreadId;
+    DWORD currentThreadId;
     DWORD waitResult;
 
     if (pcs == NULL || pcs->hEvent == NULL) return FALSE;
 
-    currentThreadId = (LONG)GetCurrentThreadId();
+    currentThreadId = GetCurrentThreadId();
 
-    if (InterlockedCompareExchange(&pcs->lOwnerThreadId, 0, 0) == currentThreadId) {
+    if (pcs->dwOwnerThreadId == currentThreadId) {
         pcs->lRecursionCount++;
         return TRUE;
     }
@@ -49,7 +49,7 @@ BOOL EnterMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
         return FALSE;
     }
 
-    InterlockedExchange(&pcs->lOwnerThreadId, currentThreadId);
+    pcs->dwOwnerThreadId = currentThreadId;
     pcs->lRecursionCount = 1;
     return TRUE;
 }
@@ -60,14 +60,14 @@ BOOL LeaveMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
 
     if (pcs == NULL || pcs->hEvent == NULL) return FALSE;
 
-    if (InterlockedCompareExchange(&pcs->lOwnerThreadId, 0, 0) != (LONG)GetCurrentThreadId()) {
+    if (pcs->dwOwnerThreadId != GetCurrentThreadId()) {
         fprintf(stderr, "[LOGIC ERROR] Attempt to release unowned critical section!\n");
         return FALSE;
     }
 
     pcs->lRecursionCount--;
     if (pcs->lRecursionCount == 0) {
-        InterlockedExchange(&pcs->lOwnerThreadId, 0);
+        pcs->dwOwnerThreadId = 0;
         if (!SetEvent(pcs->hEvent)) {
             PrintApiError("SetEvent (LeaveMyCriticalSection)");
             return FALSE;
@@ -225,12 +225,17 @@ LONG GetActiveWriters(void) {
 }
 
 void PrintSafe(const char* str) {
+    int count = 0;
     EnterMyCriticalSection(&g_csConsole);
     while (*str) {
         putchar(*str++);
-        fflush(stdout);
-        Sleep(5); // Задержка гарантирует перемешивание, если секция отключена
+        count++;
+        if (count % 15 == 0) {
+            fflush(stdout);
+            Sleep(1);
+        }
     }
+    fflush(stdout);
     LeaveMyCriticalSection(&g_csConsole);
 }
 
