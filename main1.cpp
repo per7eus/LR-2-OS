@@ -4,7 +4,7 @@
 
 typedef struct {
     HANDLE hEvent;
-    DWORD dwOwnerThreadId;
+    volatile LONG lOwnerThreadId;
     LONG lRecursionCount;
 } MY_CRITICAL_SECTION;
 
@@ -16,7 +16,7 @@ void PrintApiError(const char* funcName) {
 BOOL InitMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
     if (pcs == NULL) return FALSE;
 
-    pcs->dwOwnerThreadId = 0;
+    pcs->lOwnerThreadId = 0;
     pcs->lRecursionCount = 0;
 
     pcs->hEvent = CreateEventA(NULL, FALSE, TRUE, NULL);
@@ -28,14 +28,15 @@ BOOL InitMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
 }
 
 BOOL EnterMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
-    DWORD currentThreadId;
+    LONG currentThreadId;
     DWORD waitResult;
 
     if (pcs == NULL || pcs->hEvent == NULL) return FALSE;
 
-    currentThreadId = GetCurrentThreadId();
+    currentThreadId = (LONG)GetCurrentThreadId();
 
-    if (pcs->dwOwnerThreadId == currentThreadId) {
+    // Атомарная проверка текущего владельца (поддержка рекурсивного входа)
+    if (InterlockedCompareExchange(&pcs->lOwnerThreadId, 0, 0) == currentThreadId) {
         pcs->lRecursionCount++;
         return TRUE;
     }
@@ -46,7 +47,7 @@ BOOL EnterMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
         return FALSE;
     }
 
-    pcs->dwOwnerThreadId = currentThreadId;
+    InterlockedExchange(&pcs->lOwnerThreadId, currentThreadId);
     pcs->lRecursionCount = 1;
     return TRUE;
 }
@@ -54,14 +55,14 @@ BOOL EnterMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
 BOOL LeaveMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
     if (pcs == NULL || pcs->hEvent == NULL) return FALSE;
 
-    if (pcs->dwOwnerThreadId != GetCurrentThreadId()) {
+    if (InterlockedCompareExchange(&pcs->lOwnerThreadId, 0, 0) != (LONG)GetCurrentThreadId()) {
         fprintf(stderr, "[LOGIC ERROR] Attempt to release unowned critical section!\n");
         return FALSE;
     }
 
     pcs->lRecursionCount--;
     if (pcs->lRecursionCount == 0) {
-        pcs->dwOwnerThreadId = 0;
+        InterlockedExchange(&pcs->lOwnerThreadId, 0);
         if (!SetEvent(pcs->hEvent)) {
             PrintApiError("SetEvent (LeaveMyCriticalSection)");
             return FALSE;
@@ -268,6 +269,12 @@ DWORD WINAPI ReaderThread(LPVOID lpParam) {
             Sleep(35);
         } else if (popRes == 0) {
             if (GetActiveWriters() == 0) {
+                // Контрольная проверка: не успел ли писатель положить пакет перед выходом
+                if (PopMessage(&g_Queue, &msg) == 1) {
+                    printf("    [READER %lu | TID %lu] <- Received (%lu bytes): \"%s\"\n",
+                           readerNum, threadId, msg.dwDataSize, (char*)msg.byPayload);
+                    continue;
+                }
                 break;
             }
             Sleep(10);
