@@ -35,7 +35,6 @@ BOOL EnterMyCriticalSection(MY_CRITICAL_SECTION* pcs) {
 
     currentThreadId = (LONG)GetCurrentThreadId();
 
-    // Атомарная проверка текущего владельца (поддержка рекурсивного входа)
     if (InterlockedCompareExchange(&pcs->lOwnerThreadId, 0, 0) == currentThreadId) {
         pcs->lRecursionCount++;
         return TRUE;
@@ -218,12 +217,21 @@ LONG GetActiveWriters(void) {
     return count;
 }
 
+void PrintGarbled(const char* str) {
+    while (*str) {
+        putchar(*str++);
+        fflush(stdout);
+        SwitchToThread();
+    }
+}
+
 DWORD WINAPI WriterThread(LPVOID lpParam) {
     DWORD writerNum = (DWORD)(ULONG_PTR)lpParam;
     DWORD threadId = GetCurrentThreadId();
     DWORD i;
     MESSAGE msg;
     char textBuffer[MAX_PAYLOAD_SIZE];
+    char logBuffer[256];
     int pushRes;
 
     for (i = 1; i <= MESSAGES_PER_WRITER; i++) {
@@ -233,23 +241,25 @@ DWORD WINAPI WriterThread(LPVOID lpParam) {
 
         int len = _snprintf(textBuffer, MAX_PAYLOAD_SIZE - 1,
                             "Packet #%lu from Writer-%lu (TID:%lu)", i, writerNum, threadId);
+        textBuffer[MAX_PAYLOAD_SIZE - 1] = '\0';
         msg.dwDataSize = (DWORD)(len + 1);
         CopyMemory(msg.byPayload, textBuffer, msg.dwDataSize);
 
         pushRes = PushMessage(&g_Queue, &msg);
         if (pushRes == 1) {
-            printf("[WRITER %lu | TID %lu] -> Sent: \"%s\"\n",
-                   writerNum, threadId, (char*)msg.byPayload);
+            _snprintf(logBuffer, sizeof(logBuffer) - 1,
+                      "[WRITER %lu | TID %lu] -> Sent: \"%s\"\n",
+                      writerNum, threadId, (char*)msg.byPayload);
+            logBuffer[sizeof(logBuffer) - 1] = '\0';
+            PrintGarbled(logBuffer);
         } else {
             fprintf(stderr, "[WRITER %lu] Critical failure while pushing!\n", writerNum);
             DecrementActiveWriters();
             return 1;
         }
-        Sleep(20);
     }
 
     DecrementActiveWriters();
-    printf("[WRITER %lu | TID %lu] Finished work.\n", writerNum, threadId);
     return 0;
 }
 
@@ -257,6 +267,7 @@ DWORD WINAPI ReaderThread(LPVOID lpParam) {
     DWORD readerNum = (DWORD)(ULONG_PTR)lpParam;
     DWORD threadId = GetCurrentThreadId();
     MESSAGE msg;
+    char logBuffer[256];
     int popRes;
 
     while (TRUE) {
@@ -264,28 +275,30 @@ DWORD WINAPI ReaderThread(LPVOID lpParam) {
         popRes = PopMessage(&g_Queue, &msg);
 
         if (popRes == 1) {
-            printf("    [READER %lu | TID %lu] <- Received (%lu bytes): \"%s\"\n",
-                   readerNum, threadId, msg.dwDataSize, (char*)msg.byPayload);
-            Sleep(35);
+            _snprintf(logBuffer, sizeof(logBuffer) - 1,
+                      "    [READER %lu | TID %lu] <- Received (%lu bytes): \"%s\"\n",
+                      readerNum, threadId, msg.dwDataSize, (char*)msg.byPayload);
+            logBuffer[sizeof(logBuffer) - 1] = '\0';
+            PrintGarbled(logBuffer);
         } else if (popRes == 0) {
             if (GetActiveWriters() == 0) {
-                // Контрольная проверка: не успел ли писатель положить пакет перед выходом
                 if (PopMessage(&g_Queue, &msg) == 1) {
-                    printf("    [READER %lu | TID %lu] <- Received (%lu bytes): \"%s\"\n",
-                           readerNum, threadId, msg.dwDataSize, (char*)msg.byPayload);
+                    _snprintf(logBuffer, sizeof(logBuffer) - 1,
+                              "    [READER %lu | TID %lu] <- Received (%lu bytes): \"%s\"\n",
+                              readerNum, threadId, msg.dwDataSize, (char*)msg.byPayload);
+                    logBuffer[sizeof(logBuffer) - 1] = '\0';
+                    PrintGarbled(logBuffer);
                     continue;
                 }
                 break;
             }
-            Sleep(10);
+            SwitchToThread();
         } else {
             fprintf(stderr, "[READER %lu] Critical failure while popping!\n", readerNum);
             return 1;
         }
     }
 
-    printf("    [READER %lu | TID %lu] Queue empty and no writers left. Exiting.\n",
-           readerNum, threadId);
     return 0;
 }
 
@@ -344,7 +357,7 @@ int main(void) {
 
     DeleteMyCriticalSection(&g_csWriters);
     DestroyQueue(&g_Queue);
-    printf("=== Execution completed successfully. All resources freed. ===\n");
+    printf("\n=== Execution completed successfully. All resources freed. ===\n");
 
     return 0;
 }
